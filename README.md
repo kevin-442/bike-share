@@ -1,28 +1,38 @@
-# Bike-share Arrival Rates
+# Bike-share placement simulation
 
-This repository contains `bike_functions.R`, which has two functions for modeling bike-share requests with a non-homogeneous Poisson process (NHPP).
+Estimates hourly demand for each origin-destination pair from past trips,
+simulates daily requests with independent non-homogeneous Poisson processes,
+and compares an equal placement of the fleet with a demand-based placement.
+Both placements are run on the same simulated requests each day, and the
+measure is the mean number of requests served per day.
 
-## Functions
+## Files
 
-- `estimate_arrival_rates(data, window_start, window_end)`: takes trip data and an observation window and returns the estimated hourly request rate for each origin-destination pair. It adjusts observed departures for the fraction of time the origin station had at least one bike available.
+- `bike_functions.R`: all functions (rate estimation, request simulation,
+  serving requests, placement comparison)
+- `tests/test_bikes.R`: tests with small hand-checked examples
+- `run_analysis.R`: main analysis script; fleet size, number of simulated
+  days, and seed are set at the top
+- `results/`: generated tables and figures
 
-- `simulate_arrivals(rates, start_time, end_time)`: takes the rate table from `estimate_arrival_rates()` and simulates customer requests over [start_time, end_time) using thinning.
+## Required packages
 
-## Running an example
-
-``` r
-library(tidyverse)
-library(lubridate)
-source("bike_functions.R")
-
-bikes <- read_csv("../Data/sample_bike.csv",
-                  col_types = cols(.default = col_character())) %>%
-  select(-1)
-
-# estimate hourly rates from February 16-21, 2022
-rates <- estimate_arrival_rates(bikes, "2022-02-16", "2022-02-22")
-
-# simulate one day of requests using those rates
-sim <- simulate_arrivals(rates, "2022-02-22", "2022-02-23")
-head(sim)
+```r
+install.packages(c("tidyverse", "lubridate", "testthat"))
 ```
+
+## Data
+
+The raw trip data is not in this repository (the `data/` folder is listed in
+`.gitignore`). Put the CSV at `data/sample_bike.csv`. The first column is a
+row index, followed by `start_station`, `end_station`, `start_time`, and
+`end_time`. Station `R` marks rebalancing trips.
+```
+
+## Assumptions
+
+- A bike arrives at its destination immediately after a request is served.
+- Hourly rates repeat every day.
+- A request at a station with no bikes is lost.
+- Rates that cannot be estimated (no bike available in that hour) are filled
+  with the mean of the same pair's other hours, or 0 if every hour is missing.

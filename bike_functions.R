@@ -1,22 +1,18 @@
 library(tidyverse)
 library(lubridate)
-library(testthat)
 
-# Solution (for tests):
-
-#' Estimate hourly NHPP arrival rates
+#' Estimate hourly request rates from bike-share trip data
 #'
-#' @param data Trip data with columns start_station, end_station, start_time,
-#'   end_time.
-#' @param window_start,window_end Observation window [start, end) as date-time
-#'   strings (UTC). Must cover a whole number of days.
+#' Rates are adjusted for bike availability, since a trip can only be
+#' observed while the origin station has at least one bike.
+#'
+#' @param data Tibble with start_station, end_station, start_time, end_time.
+#'   Station "R" marks a rebalancing trip.
+#' @param window_start,window_end Observation window (UTC date-time strings),
+#'   a positive whole number of days.
 #' @return Tibble with origin, destination, hour (0-23), observed_rate,
-#'   availability, and rate (observed_rate / availability, NA if availability
-#'   is 0).
-#' @details Stops if a required column is missing, the window is not a positive
-#'   whole number of days, or any start_time or end_time cannot be parsed.
-#'   Every station starts with 0 bikes, as in Week 10.
-
+#'   availability, and rate (requests per hour). rate is NA when the origin
+#'   was never available in that hour.
 estimate_arrival_rates <- function(data, window_start, window_end) {
   
   # check required columns
@@ -136,67 +132,17 @@ estimate_arrival_rates <- function(data, window_start, window_end) {
 }
 
 
-# test data
-tiny <- tibble(
-  start_station = c("R", "A", "R"),
-  end_station = c("A", "B", "A"),
-  start_time = c(
-    "2022-02-15 08:00:00",
-    "2022-02-16 10:00:00",
-    "2022-02-17 09:30:00"
-  ),
-  end_time = c(
-    "2022-02-15 08:00:00",
-    "2022-02-16 10:05:00",
-    "2022-02-17 09:30:00"
-  )
-)
-
-# tests
-test_that("estimate_arrival_rates matches hand calculation", {
-  
-  out <- estimate_arrival_rates(tiny, "2022-02-16", "2022-02-18")
-  
-  # Hour 10: available 1 of 2 days
-  r10 <- filter(out, origin == "A", destination == "B", hour == 10)
-  expect_equal(r10$observed_rate, 0.5)
-  expect_equal(r10$availability, 0.5)
-  expect_equal(r10$rate, 1)
-  
-  # Hour 9: available 1.5 of 2 hours
-  r9 <- filter(out, origin == "A", destination == "B", hour == 9)
-  expect_equal(r9$availability, 0.75)
-  expect_equal(r9$rate, 0)
-  
-  expect_equal(nrow(filter(out, origin == "A", destination == "B")), 24)
-  
-  # Never available at hour 10
-  out2 <- estimate_arrival_rates(tiny[1:2, ], "2022-02-16", "2022-02-18")
-  expect_true(is.na(filter(out2, hour == 10)$rate))
-  
-  # Input checks
-  expect_error(estimate_arrival_rates(tiny[, 1:3], "2022-02-16", "2022-02-18"))
-  expect_error(estimate_arrival_rates(tiny, "2022-02-18", "2022-02-16"))
-  expect_error(estimate_arrival_rates(tiny, "2022-02-16", "2022-02-17 12:00:00"))
-})
-
-bikes <- read_csv("../Data/sample_bike.csv",
-                  col_types = cols(.default = col_character())) %>%
-  select(-1)
-
-rates <- estimate_arrival_rates(bikes, "2022-02-16", "2022-02-22")
-
-head(rates)
-
-#' simulate customer requests by thinning
+#' Simulate customer requests from independent NHPPs
 #'
 #' @param rates Table with origin, destination, hour (0-23), and rate
 #'   (requests per hour), as returned by estimate_arrival_rates().
 #'   NA rates are treated as 0.
-#' @param start_time,end_time Interval [start_time, end_time) as date-time strings (UTC).
+#' @param start_time,end_time Interval [start_time, end_time) as date-time
+#'   strings (UTC).
 #' @return Tibble with origin, destination, and arrival_time, sorted by
 #'   arrival_time. Has zero rows if there are no arrivals.
-#' @details Stops if end_time is not after start_time or if any rate is negative.
+#' @details Stops if end_time is not after start_time or if any rate is
+#'   negative.
 simulate_arrivals <- function(rates, start_time, end_time) {
   
   # check observation window and rates
@@ -238,7 +184,7 @@ simulate_arrivals <- function(rates, start_time, end_time) {
     
     if (max_rate == 0) return(NULL)
     
-    # generate candidate arrival times
+    # generate candidate arrival times at the max rate
     candidate_times <- numeric(0)
     last_time <- 0
     
@@ -254,7 +200,7 @@ simulate_arrivals <- function(rates, start_time, end_time) {
       last_time <- max(times)
     }
     
-    # keep candidates according to the hourly arrival rates
+    # thinning: keep candidates according to the hourly arrival rates
     candidate_arrivals <- window_start + candidate_times * 3600
     
     accepted <- runif(length(candidate_arrivals)) <
@@ -273,44 +219,116 @@ simulate_arrivals <- function(rates, start_time, end_time) {
 }
 
 
-test_that("simulate_arrivals boundaries", {
+#' Serve one day of requests from a starting placement
+#'
+#' A request is served if its origin has a bike, and the bike moves to the
+#' destination immediately. A same-station trip is served but changes
+#' nothing. If the origin is empty the request is unserved.
+#'
+#' @param bikes Named numeric vector of starting bikes at each station.
+#' @param requests Tibble with origin and destination, in time order.
+#' @return List with served, unserved, and final (bikes at each station
+#'   at the end of the day).
+serve_requests <- function(bikes, requests) {
   
-  # all rates NA -> empty table with the right columns
-  none <- simulate_arrivals(
-    tibble(origin = "A", destination = "B", hour = 0:23,
-           rate = NA_real_),
-    "2022-02-22", "2022-02-23"
-  )
+  served <- 0
   
-  expect_equal(nrow(none), 0)
-  expect_named(none, c("origin", "destination", "arrival_time"))
+  for (i in seq_len(nrow(requests))) {
+    from <- requests$origin[i]
+    to <- requests$destination[i]
+    
+    if (bikes[[from]] < 1) next
+    
+    served <- served + 1
+    
+    if (from != to) {
+      bikes[[from]] <- bikes[[from]] - 1
+      bikes[[to]] <- bikes[[to]] + 1
+    }
+  }
   
-  # only hour 8 has demand -> all arrivals are in hour 8 and inside the window
-  r <- tibble(
-    origin = "A", destination = "B", hour = 0:23,
-    rate = c(rep(0, 8), 20, rep(0, 15))
-  )
-  
-  s <- simulate_arrivals(r, "2022-02-22", "2022-02-25")
-  
-  expect_true(all(hour(s$arrival_time) == 8))
-  expect_true(all(s$arrival_time >= as_datetime("2022-02-22") &
-                    s$arrival_time < as_datetime("2022-02-25")))
-  expect_equal(nrow(s) / 3, 20, tolerance = 0.5)
-  
-  # constant rate 5 for 24 hours -> about 120 arrivals
-  c5 <- tibble(origin = "A", destination = "B", hour = 0:23, rate = 5)
-  
-  expect_equal(
-    nrow(simulate_arrivals(c5, "2022-02-22", "2022-02-23")),
-    120,
-    tolerance = 0.3
-  )
-  
-  # invalid window
-  expect_error(simulate_arrivals(r, "2022-02-23", "2022-02-22"))
-})
+  list(served = served,
+       unserved = nrow(requests) - served,
+       final = bikes)
+}
 
-sim <- simulate_arrivals(rates, "2022-02-22", "2022-02-23")
 
-head(sim)
+#' Compare an equal and a demand-based bike placement
+#'
+#' Rates are estimated from trip_data, NA rates are filled with the mean of
+#' the same pair's other hours (0 if all are NA), and both placements are run
+#' on the same simulated requests each day.
+#'
+#' @param trip_data Trip data as in estimate_arrival_rates().
+#' @param fleet_size Total number of bikes.
+#' @param n_days Number of simulated days.
+#' @param window_start,window_end Window used to estimate rates.
+#' @return Data frame with one row per day and placement: day, placement,
+#'   total_requests, served, unhappy_customers.
+simulate_requests <- function(trip_data, fleet_size, n_days = 100,
+                              window_start = "2022-02-16",
+                              window_end = "2022-02-22") {
+  
+  use_rates <- estimate_arrival_rates(trip_data, window_start, window_end)
+  
+  # fill NA rates with the mean of the other hours for the same pair
+  start_end_pair <- paste(use_rates$origin, use_rates$destination)
+  
+  for (p in unique(start_end_pair)) {
+    rows <- which(start_end_pair == p)
+    
+    average_rate <- mean(use_rates$rate[rows], na.rm = TRUE)
+    if (is.na(average_rate)) { average_rate <- 0 }
+    
+    missing <- rows[is.na(use_rates$rate[rows])]
+    use_rates$rate[missing] <- average_rate
+  }
+  
+  # equal placement and demand-based placement
+  stations <- unique(c(use_rates$origin, use_rates$destination))
+  num_station <- length(stations)
+  
+  even <- rep(fleet_size %/% num_station, num_station) +
+    as.numeric(seq_len(num_station) <= fleet_size %% num_station)
+  names(even) <- stations
+  
+  # expected departures per day from each station
+  weight <- sapply(stations, function(s) sum(use_rates$rate[use_rates$origin == s]))
+  
+  if (sum(weight) == 0) {
+    demand <- even
+  } else {
+    ideal <- fleet_size * weight / sum(weight)
+    demand <- floor(ideal)
+    left <- fleet_size - sum(demand)
+    if (left > 0) {
+      top <- order(ideal - demand, decreasing = TRUE)[seq_len(left)]
+      demand[top] <- demand[top] + 1
+    }
+  }
+  
+  placements <- list(equal = even, optimal = demand)
+  
+  # both placements see the same requests each day
+  results <- data.frame()
+  
+  for (day in 1:n_days) {
+    
+    sim <- simulate_arrivals(use_rates, "2022-02-15", "2022-02-16")
+    
+    for (placement_type in names(placements)) {
+      
+      out <- serve_requests(placements[[placement_type]], sim)
+      
+      results <- rbind(
+        results,
+        data.frame(day = day,
+                   placement = placement_type,
+                   total_requests = nrow(sim),
+                   served = out$served,
+                   unhappy_customers = out$unserved))
+    }
+  }
+  
+  return(results)
+}
