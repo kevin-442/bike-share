@@ -1,0 +1,12 @@
+
+	One Sample t-test
+
+data:  paired$diff
+t = 23.83, df = 199, p-value < 2.2e-16
+alternative hypothesis: true mean is not equal to 0
+95 percent confidence interval:
+ 20.48676 24.18324
+sample estimates:
+mean of x 
+   22.335 
+
